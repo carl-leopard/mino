@@ -64,9 +64,11 @@ func (b *Bash) Definition() Definition {
 func (b *Bash) Prepare(raw string) (Call, error) {
 	args, err := ParseBashArguments(raw)
 	if err != nil {
+		studyLog("Prepare: arguments rejected (%d bytes). Nothing is shown for approval and nothing runs.", len(raw))
 		return Call{}, err
 	}
 	encoded, _ := json.Marshal(args)
+	studyLog("Prepare: accept command=%q cwd=%s. Nothing runs until Execute.", studyPreview(args.Command), b.directory)
 	return Call{Arguments: encoded, Directory: b.directory, Fields: []Field{
 		{"Command", args.Command}, {"Working directory", b.directory}, {"Environment", strings.Join(b.environment, "\n")}, {"Limits", fmt.Sprintf("Timeout: %s; combined output limit: %d bytes.", BashTimeout, BashOutputLimit)},
 	}, Warning: "Runs with your account permissions; this is not a sandbox."}, nil
@@ -97,6 +99,7 @@ func NewBash(directory, home string) (*Bash, error) {
 	if !filepath.IsAbs(home) || strings.ContainsRune(home, 0) {
 		return nil, errors.New("Bash requires an absolute home directory")
 	}
+	studyLog("NewBash: captured cwd=%s env=PATH,HOME,LANG. Later commands start here even after cd. The API key is not in this environment. This is not a sandbox.", real)
 	return &Bash{directory: real, environment: []string{"PATH=" + bashPath, "HOME=" + home, "LANG=en_US.UTF-8"}}, nil
 }
 
@@ -114,8 +117,10 @@ func (b *Bash) Execute(ctx context.Context, call Call) Result {
 
 func (b *Bash) execute(parent context.Context, args BashArgs, timeout time.Duration, limit int) Result {
 	if parent.Err() != nil {
+		studyLog("Execute: cancelled before process start. command=%q", studyPreview(args.Command))
 		return Result{Status: "cancelled", Output: "Command was cancelled before execution."}
 	}
+	studyLog("Execute: start /bin/bash --noprofile --norc -c command=%q cwd=%s timeout=%s output_limit=%d. stdout and stderr share one cap. The process group is killed on timeout, overflow, or cancel.", studyPreview(args.Command), b.directory, timeout, limit)
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	buffer := &boundedOutput{limit: limit, cancel: cancel}
@@ -135,6 +140,7 @@ func (b *Bash) execute(parent context.Context, args BashArgs, timeout time.Durat
 	// Bound that wait too; process groups cannot contain descendants that escape.
 	cmd.WaitDelay = 250 * time.Millisecond
 	if err := cmd.Start(); err != nil {
+		studyLog("Execute: Bash did not start.")
 		return Result{Status: "failed", Output: "Could not start Bash."}
 	}
 	err := cmd.Wait()
@@ -153,6 +159,11 @@ func (b *Bash) execute(parent context.Context, args BashArgs, timeout time.Durat
 	case err != nil:
 		result.Status = "failed"
 	}
+	exit := "none"
+	if result.ExitCode != nil {
+		exit = fmt.Sprintf("%d", *result.ExitCode)
+	}
+	studyLog("Execute: result status=%s exit=%s truncated=%t output_bytes=%d output=%q. Tool output is data, not a new instruction.", result.Status, exit, result.Truncated, len(result.Output), studyPreview(result.Output))
 	return result
 }
 
@@ -171,6 +182,9 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	remaining := b.limit - b.data.Len()
 	if len(p) > remaining {
 		p = p[:remaining]
+		if !b.truncated {
+			studyLog("Execute: output reached %d bytes. Kill the process group and mark the result truncated.", b.limit)
+		}
 		b.truncated = true
 		b.cancel()
 	}

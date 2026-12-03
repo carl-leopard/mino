@@ -24,6 +24,7 @@ func loadInstructions() (string, error) {
 	path := filepath.Join(directory, "SOUL.md")
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
+		studyLog("soul: %s is missing. Create it from the embedded default and do not read the working directory.", soulLocation)
 		if err := createSoul(path); err != nil {
 			return "", err
 		}
@@ -48,8 +49,10 @@ func loadInstructions() (string, error) {
 		return "", fmt.Errorf("Failed to read %s: %w", soulLocation, err)
 	}
 	if len(data) > maxSoulBytes || !utf8.Valid(data) || strings.TrimSpace(string(data)) == "" {
+		studyLog("soul: %s rejected. It must be non-empty UTF-8 of at most 64 KiB.", soulLocation)
 		return "", fmt.Errorf("%s must contain non-empty UTF-8 text of at most 64 KiB", soulLocation)
 	}
+	studyLog("soul: loaded %d bytes from %s. This text becomes instructions, not session history.", len(data), soulLocation)
 	return string(data), nil
 }
 

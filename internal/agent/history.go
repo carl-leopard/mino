@@ -85,6 +85,7 @@ func OpenSession(dir string, available []tools.Tool) (_ *Session, err error) {
 		return nil, err
 	}
 	h.writer = h.file
+	studyLog("OpenSession: lock held. Session file %s. Replay does not execute tools or call the model.", path)
 	for _, d := range []string{sessions, dir} {
 		if err = syncHistoryDirectory(d); err != nil {
 			return nil, fmt.Errorf("Failed to sync history directory: %w", err)
@@ -105,11 +106,14 @@ func OpenSession(dir string, available []tools.Tool) (_ *Session, err error) {
 		return nil, errors.New("History exceeds the 64 MiB limit")
 	}
 	if err = h.load(data); err != nil {
+		studyLog("OpenSession: replay failed. The session is not used. %v", err)
 		return nil, err
 	}
 	if h.state.pending.id != "" {
 		hadTools := len(h.state.pending.calls) > 0
+		studyLog("OpenSession: pending turn %s has no turn_end. Close it as interrupted without running anything. had_tool_calls=%t. %s", h.state.pending.id, hadTools, h.state.studyLine())
 		if err = h.finishTurn("interrupted"); err != nil {
+			studyLog("OpenSession: could not close the pending turn: %v", err)
 			return nil, err
 		}
 		if hadTools {
@@ -117,6 +121,9 @@ func OpenSession(dir string, available []tools.Tool) (_ *Session, err error) {
 		} else {
 			h.notice += "An interrupted turn was retained but excluded from context. It was not retried.\n"
 		}
+		studyLog("OpenSession: interrupted turn is on disk and out of context. %s", h.state.studyLine())
+	} else {
+		studyLog("OpenSession: no pending turn. Context is ready. %s", h.state.studyLine())
 	}
 	return h, nil
 }
@@ -198,6 +205,7 @@ func validHistoryText(text string) bool {
 }
 
 func (h *Session) load(data []byte) error {
+	studyLog("load: replaying %d bytes through apply. state.input starts empty. Tools are not executed.", len(data))
 	for offset, lineNo := 0, 1; offset < len(data); lineNo++ {
 		end := bytes.IndexByte(data[offset:], '\n')
 		if end < 0 {
@@ -212,6 +220,7 @@ func (h *Session) load(data []byte) error {
 			if end+1 == len(data) {
 				return h.recoverTail(data, offset)
 			}
+			studyLog("load: line %d is invalid JSON in the middle of the file. Stop without changing the file.", lineNo)
 			return fmt.Errorf("Invalid JSON in history at line %d. Restore a valid backup before restarting.", lineNo)
 		}
 		var record historyRecord
@@ -223,16 +232,20 @@ func (h *Session) load(data []byte) error {
 		if err := decoder.Decode(&record); err != nil {
 			return fmt.Errorf("Invalid history fields at line %d", lineNo)
 		}
+		studyLog("load: line %d %s", lineNo, record.studyLine())
 		if err := h.state.apply(record); err != nil {
+			studyLog("load: stopped at line %d. The file is unchanged and this session is not used. %v", lineNo, err)
 			return fmt.Errorf("Invalid history at line %d: %w", lineNo, err)
 		}
 		offset = end + 1
 	}
 	h.size = int64(len(data))
+	studyLog("load: replay finished. %s", h.state.studyLine())
 	return nil
 }
 
 func (h *Session) recoverTail(data []byte, offset int) error {
+	studyLog("load: incomplete tail at byte %d of %d. Backup the file, truncate the tail, and do not apply those bytes.", offset, len(data))
 	backup, err := os.CreateTemp(filepath.Dir(h.file.Name()), strings.TrimSuffix(filepath.Base(h.file.Name()), ".jsonl")+"-recovery-*.jsonl")
 	if err != nil {
 		return fmt.Errorf("Failed to create history recovery backup: %w", err)
@@ -260,6 +273,7 @@ func (h *Session) recoverTail(data []byte, offset int) error {
 	}
 	h.size = int64(offset)
 	h.notice = fmt.Sprintf("Recovered an incomplete history tail. Original saved to %s.\n", name)
+	studyLog("load: tail removed. Backup %s. Replayed bytes=%d. %s", name, offset, h.state.studyLine())
 	return nil
 }
 

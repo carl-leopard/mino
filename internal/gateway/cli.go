@@ -76,10 +76,13 @@ func (c *CLI) Run(ctx context.Context, handler agent.Handler) error {
 }
 
 func (c *CLI) runLines(ctx context.Context, handler agent.Handler) error {
+	studyLog("terminal: chat loop started. The gateway reads lines, displays events, and asks for approval. It does not open the session or run Bash.")
 	if err := handler.Start(ctx, c); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+			studyLog("terminal: Start was cancelled")
 			return nil
 		}
+		studyLog("terminal: Start failed: %v", err)
 		return err
 	}
 	fmt.Fprintln(c.output, "Mino - Chapter 03: Tools and the Agent Loop")
@@ -88,10 +91,12 @@ func (c *CLI) runLines(ctx context.Context, handler agent.Handler) error {
 		fmt.Fprint(c.output, "\nYou> ")
 		select {
 		case <-ctx.Done():
+			studyLog("terminal: cancelled while waiting for input")
 			fmt.Fprintln(c.output)
 			return nil
 		case line, ok := <-c.lines:
 			if !ok {
+				studyLog("terminal: input closed")
 				fmt.Fprintln(c.output)
 				return nil
 			}
@@ -100,27 +105,36 @@ func (c *CLI) runLines(ctx context.Context, handler agent.Handler) error {
 			}
 			message := strings.TrimSpace(line.text)
 			if message == "/exit" {
+				studyLog("terminal: /exit")
 				fmt.Fprintln(c.output, "Goodbye.")
 				return nil
 			}
 			if message == "" {
+				studyLog("terminal: blank line ignored; no request")
 				continue
 			}
 			if ctx.Err() != nil {
+				studyLog("terminal: cancelled before Handle")
 				return nil
 			}
+			studyLog("terminal: question %q. Call Handle and wait for the whole turn, including approvals.", studyPreview(message))
 			err := handler.Handle(ctx, message, c)
 			fmt.Fprintln(c.output)
 			var storage *agent.StorageError
 			if errors.As(err, &storage) || errors.Is(err, errTerminalOutput) {
+				studyLog("terminal: stop the chat: %v", err)
 				return err
 			}
 			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+				studyLog("terminal: cancelled during the turn")
 				return nil
 			}
 			if err != nil {
+				studyLog("terminal: this turn failed and the prompt returns: %v", err)
 				fmt.Fprintln(c.errorOutput, "Error: "+Text(err.Error()))
+				continue
 			}
+			studyLog("terminal: turn finished. Prompt for the next question.")
 		}
 	}
 }
@@ -129,13 +143,20 @@ func (c *CLI) Emit(event agent.Event) error {
 	var err error
 	switch event.Kind {
 	case "response_started":
+		studyLog("Emit: response_started. Print Assistant>. This event is not a history record.")
 		_, err = fmt.Fprint(c.output, "\nAssistant> ")
 	case "text":
 		_, err = fmt.Fprint(c.output, Text(event.Text))
 	case "notice":
+		studyLog("Emit: notice %q", studyPreview(event.Text))
 		_, err = fmt.Fprint(c.errorOutput, Text(event.Text))
 	case "tool_result":
 		result := event.Result
+		exit := "none"
+		if result.ExitCode != nil {
+			exit = fmt.Sprintf("%d", *result.ExitCode)
+		}
+		studyLog("Emit: tool_result status=%s exit=%s truncated=%t output_bytes=%d. The screen shows it; the saved result is what the next request can include.", result.Status, exit, result.Truncated, len(result.Output))
 		code, truncated := "", ""
 		if result.ExitCode != nil {
 			code = fmt.Sprintf("; exit code %d", *result.ExitCode)
@@ -145,15 +166,22 @@ func (c *CLI) Emit(event agent.Event) error {
 		}
 		_, err = fmt.Fprintf(c.output, "\n[Tool result: %s%s%s]\n%s\n", Text(result.Status), code, truncated, Text(result.Output))
 	default:
+		studyLog("Emit: unknown event kind %q", event.Kind)
 		return errors.New("Unknown Agent event")
 	}
 	if err != nil {
+		studyLog("Emit: writing the event failed. Stop the chat.")
 		return errTerminalOutput
 	}
 	return nil
 }
 
 func (c *CLI) Confirm(ctx context.Context, request agent.Confirmation) (bool, error) {
+	fields := make([]string, len(request.Fields))
+	for i, field := range request.Fields {
+		fields[i] = field.Label + "=" + studyPreview(field.Value)
+	}
+	studyLog("Confirm: tool=%s fields=%s. The gateway only displays these fields. It does not execute Bash.", request.ToolName, strings.Join(fields, " | "))
 	if _, err := fmt.Fprintf(c.output, "\n[Tool: %s]\n", Text(request.ToolName)); err != nil {
 		return false, errTerminalOutput
 	}
@@ -166,11 +194,13 @@ func (c *CLI) Confirm(ctx context.Context, request agent.Confirmation) (bool, er
 		return false, errTerminalOutput
 	}
 	if !c.interactive {
+		studyLog("Confirm: denied. Approval requires an interactive terminal, so piped input cannot approve.")
 		if _, err := fmt.Fprintln(c.output, "Denied: command approval requires an interactive terminal."); err != nil {
 			return false, errTerminalOutput
 		}
 		return false, nil
 	}
+	studyLog("Confirm: waiting for y or yes. Any other answer denies this call only.")
 	return c.confirm(ctx, "Approve this operation? [y/N] ")
 }
 
@@ -193,9 +223,12 @@ func (c *CLI) confirm(ctx context.Context, prompt string) (bool, error) {
 		}
 		answer := strings.ToLower(strings.TrimSpace(line.text))
 		if answer == "/exit" {
+			studyLog("Confirm: /exit during approval. This line does not become the next question.")
 			return false, io.EOF
 		}
-		return answer == "y" || answer == "yes", nil
+		approved := answer == "y" || answer == "yes"
+		studyLog("Confirm: answer=%q approved=%t", studyPreview(answer), approved)
+		return approved, nil
 	}
 }
 
