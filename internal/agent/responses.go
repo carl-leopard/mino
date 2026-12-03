@@ -48,12 +48,14 @@ func newResponsesClient(cfg Options, instructions string) *responsesClient {
 		option.WithMaxRetries(0), // A recorded question must not be silently resubmitted.
 		option.WithMiddleware(checkResponse),
 	)
+	studyLog("respond: client ready model=%s base_url=%s retries=0 instructions_bytes=%d", cfg.Model, cfg.BaseURL, len(instructions))
 	return client
 }
 
 // respond sends explicit conversation input and delivers each text delta immediately.
 // https://developers.openai.com/api/docs/guides/streaming-responses
 func (c *responsesClient) respond(ctx context.Context, input responses.ResponseInputParam, emit func(string) error) (modelReply, error) {
+	studyLog("respond: send model=%s input_items=%d instructions_bytes=%d store=false include=reasoning.encrypted_content", c.config.Model, len(input), len(c.instructions))
 	var response *http.Response
 	stream := c.api.NewStreaming(ctx, responses.ResponseNewParams{
 		Model:        c.config.Model,
@@ -66,10 +68,13 @@ func (c *responsesClient) respond(ctx context.Context, input responses.ResponseI
 
 	hasText, refusing := false, false
 	var text strings.Builder
+	deltas := 0
 	for stream.Next() {
 		event := stream.Current()
 		switch event.Type {
 		case "response.output_text.delta", "response.refusal.delta":
+			deltas++
+			studyLog("respond: event %s #%d bytes=%d", event.Type, deltas, len(event.Delta))
 			if strings.TrimSpace(event.Delta) != "" {
 				hasText = true
 			}
@@ -80,9 +85,11 @@ func (c *responsesClient) respond(ctx context.Context, input responses.ResponseI
 				refusing = true
 			}
 			if err := emit(delta); err != nil {
+				studyLog("respond: emit failed. Stop reading the stream: %v", err)
 				return modelReply{}, err
 			}
 		case "response.completed":
+			studyLog("respond: event response.completed status=%s output_items=%d deltas=%d", event.Response.Status, len(event.Response.Output), deltas)
 			result := event.Response
 			responseError := result.JSON.Error.Raw()
 			if result.Status == "failed" || (responseError != "" && responseError != "null") {
@@ -99,16 +106,23 @@ func (c *responsesClient) respond(ctx context.Context, input responses.ResponseI
 				reply.Output = append(reply.Output, json.RawMessage(item.RawJSON()))
 			}
 			if _, err := reply.inputItems(); err != nil {
+				studyLog("respond: completed output cannot be saved: %v", err)
 				return modelReply{}, err
 			}
+			studyLog("respond: return reply text_bytes=%d output_items=%d", len(reply.Text), len(reply.Output))
 			return reply, nil
 		case "response.failed", "error":
+			studyLog("respond: event %s", event.Type)
 			return modelReply{}, errors.New("Model generation failed. Check the service status and model settings.")
 		case "response.incomplete":
+			studyLog("respond: event response.incomplete")
 			return modelReply{}, errors.New("Model response is incomplete. Try again or shorten your question.")
+		default:
+			studyLog("respond: ignore event %s", event.Type)
 		}
 	}
 	if err := stream.Err(); err != nil {
+		studyLog("respond: stream ended with an error before completion")
 		switch {
 		case errors.Is(err, context.Canceled):
 			return modelReply{}, context.Canceled
@@ -126,6 +140,7 @@ func (c *responsesClient) respond(ctx context.Context, input responses.ResponseI
 		}
 	}
 	// EOF or [DONE] alone does not establish that generation succeeded.
+	studyLog("respond: stream closed before response.completed")
 	return modelReply{}, errors.New("Model response is incomplete: the stream ended before completion. Try again.")
 }
 
@@ -135,6 +150,7 @@ func checkResponse(req *http.Request, next option.MiddlewareNext) (*http.Respons
 	if err != nil {
 		return response, err
 	}
+	studyLog("respond: HTTP %d %s", response.StatusCode, response.Header.Get("Content-Type"))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		// Do not read or display a server error body, which may contain private input.
 		response.Body.Close()
@@ -142,6 +158,7 @@ func checkResponse(req *http.Request, next option.MiddlewareNext) (*http.Respons
 	}
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "text/event-stream" {
+		studyLog("respond: expected text/event-stream")
 		response.Body.Close()
 		return response, errors.New("Expected a Responses API stream")
 	}

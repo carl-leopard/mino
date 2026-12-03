@@ -30,16 +30,22 @@ func loadConfig(prompt func(label, fallback string, secret bool) (string, error)
 	var cfg config
 	data, err := os.ReadFile(path)
 	if err == nil {
+		studyLog("config: read %d bytes from %s", len(data), configLocation)
 		if err := json.Unmarshal(data, &cfg); err != nil {
+			studyLog("config: JSON in %s is invalid", configLocation)
 			return config{}, fmt.Errorf("Invalid JSON in %s. Fix the file and restart.", configLocation)
 		}
 		if err := os.Chmod(path, 0600); err != nil {
 			return config{}, fmt.Errorf("Failed to secure config file permissions: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		studyLog("config: failed to read %s: %v", configLocation, err)
 		return config{}, fmt.Errorf("Failed to read config: %w", err)
+	} else {
+		studyLog("config: %s is missing. Missing fields will be prompted.", configLocation)
 	}
 	cfg.normalize()
+	studyLog("config: fields present base_url=%t model=%t api_key=%t", cfg.BaseURL != "", cfg.Model != "", cfg.APIKey != "")
 	if cfg.BaseURL != "" {
 		if err := validateBaseURL(cfg.BaseURL); err != nil {
 			return config{}, err
@@ -56,8 +62,10 @@ func loadConfig(prompt func(label, fallback string, secret bool) (string, error)
 		{&cfg.APIKey, "API Key", "", true},
 	} {
 		if *field.value != "" {
+			studyLog("config: keep saved %s", field.label)
 			continue
 		}
+		studyLog("config: %s is empty and must be entered", field.label)
 		if prompt == nil {
 			return config{}, fmt.Errorf("Missing %s. Start Mino in a terminal to complete setup.", field.label)
 		}
@@ -76,10 +84,15 @@ func loadConfig(prompt func(label, fallback string, secret bool) (string, error)
 		return config{}, err
 	}
 	if changed {
+		studyLog("config: writing the completed settings to %s", configLocation)
 		if err := saveConfig(cfg); err != nil {
+			studyLog("config: save failed: %v", err)
 			return config{}, err
 		}
+	} else {
+		studyLog("config: nothing new to save")
 	}
+	studyLog("config: ready base_url=%s model=%s api_key_set=%t", cfg.BaseURL, cfg.Model, cfg.APIKey != "")
 	return cfg, nil
 }
 
